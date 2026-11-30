@@ -9,9 +9,10 @@ github="https://github.com/PostHog/posthog/releases/download"
 # resolves ../ in a URL, so a version such as 1.0.0/../.. could point the checksum at another repository.
 exact_version='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
-# Writes to stdout when $2 is -.
+# Writes to stdout when $2 is -. GitHub's download servers sometimes answer with a status curl doesn't
+# count as transient, such as 618, so every error is retried.
 fetch() {
-    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 10 -o "$2" "$1"
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-all-errors --connect-timeout 10 -o "$2" "$1"
 }
 
 # Hashes stdin, because sha256sum prefixes its output with a backslash when the file name has one, as
@@ -120,7 +121,7 @@ install() {
     # The checksum always comes from the GitHub release, so the bucket, the GitHub release and the
     # cache would all have to hold the same wrong file for a bad archive to pass.
     if ! fetch "$github/hog%2Fv$version/SHA256SUMS" "$sums"; then
-        echo "::error title=No hog release::There is no hog $version release on GitHub. Check the version input."
+        echo "::error title=No hog release::Couldn't download the SHA256SUMS of hog $version from its GitHub release. Check the version input, then re-run the job in case GitHub failed."
         exit 1
     fi
     expected=$(awk -v file="$file" '$2 == file { print $1 }' "$sums")
