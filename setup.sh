@@ -5,6 +5,9 @@ set -euo pipefail
 
 releases="https://releases.posthog.com/hog"
 github="https://github.com/PostHog/posthog/releases/download"
+# The version goes into URLs and paths, so it is checked against this wherever it comes from. curl
+# resolves ../ in a URL, so a version such as 1.0.0/../.. could point the checksum at another repository.
+exact_version='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
 # Writes to stdout when $2 is -.
 fetch() {
@@ -29,7 +32,7 @@ newest_matching() {
     # major or minor came out since.
     latest=$(fetch "$releases/latest/manifest.json" - 2>/dev/null |
         sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' | head -n1 || true)
-    if [[ "$latest" == "$prefix".* ]]; then
+    if [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$latest" == "$prefix".* ]]; then
         echo "$latest"
         return
     fi
@@ -47,7 +50,7 @@ newest_matching() {
 resolve() {
     local requested version target arch file
     requested="${INPUT_VERSION#v}"
-    if [[ "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    if [[ "$requested" =~ $exact_version ]]; then
         version="$requested"
     elif [[ "$requested" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
         version=$(newest_matching "$requested")
@@ -107,6 +110,10 @@ resolve() {
 install() {
     local version="$HOG_VERSION" file="$HOG_FILE" archive="$HOG_ARCHIVE_DIR/$HOG_FILE"
     local sums dir expected actual exe=""
+    if ! [[ "$version" =~ $exact_version ]]; then
+        echo "::error title=Invalid version::'$version' is not a hog version."
+        exit 1
+    fi
     dir="$RUNNER_TEMP/hog-$version"
     sums="$RUNNER_TEMP/hog-$version-SHA256SUMS"
 
