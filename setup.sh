@@ -10,12 +10,14 @@ fetch() {
     curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 10 -o "$2" "$1"
 }
 
+# Hashes stdin, because sha256sum prefixes its output with a backslash when the file name has one, as
+# Windows paths such as D:\a\_temp do.
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{ print $1 }'
+        sha256sum <"$1" | awk '{ print $1 }'
     else
         # macOS runners have shasum but not sha256sum.
-        shasum -a 256 "$1" | awk '{ print $1 }'
+        shasum -a 256 <"$1" | awk '{ print $1 }'
     fi
 }
 
