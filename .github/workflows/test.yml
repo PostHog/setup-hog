@@ -1,0 +1,169 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  HOG_VERSION: 1.0.0
+
+jobs:
+  install:
+    name: Install hog (${{ matrix.name }}${{ matrix.musl-loader && ', musl loader present' || '' }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: darwin-arm64, os: macos-15 }
+          - { name: darwin-x64, os: macos-15-intel }
+          - { name: windows-x64, os: windows-2025 }
+          - { name: windows-arm64, os: windows-11-arm }
+          - { name: linux-x64-musl, os: ubuntu-24.04, container: 'alpine:3.21' }
+          # A glibc runner with the musl loader installed still needs the glibc archive.
+          - { name: linux-x64, os: ubuntu-24.04, musl-loader: true }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 10
+    steps:
+      - name: Install bash, curl and the C++ runtime hog needs
+        if: matrix.container != ''
+        run: apk add --no-cache bash curl libstdc++ libgcc
+
+      - name: Install the musl loader
+        if: matrix.musl-loader
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up hog
+        id: hog
+        uses: ./
+        with:
+          version: v${{ env.HOG_VERSION }}
+          # Every archive of hog 1.0.0 the matrix installs, so the pin check passes on each of them.
+          sha256: |
+            e31e92bb57fcc0b1fc748c360e797b03e5f1fc1c15a2279f27fb5bb104cea232
+            7ceea519c3b6216ffe3ab7820ad3791e8b4ce03d8b16ce910c348578a6ce7849
+            1eff69004ea5ea375de4f594a826ac1412859fa7a4c2b9bcac38b926f623c60e
+            5c967034838c9da1754d283887517caea21866015af0dca0cb05e62e00f1b51d
+            b11523579a8183493443f7aedabf624e2c99501c4732f1174fb9f6990303bd35
+            331c848d38d9b7d8f7f642582c153760300f1b73bd22d096b1eb2b9a2b6fb916
+            093006cedb31049fdd40a0cb10d58ef4fa7c3f277e4d7d88c6fddd197564b63a
+
+      - name: Check the outputs and that hog is on PATH
+        shell: bash
+        env:
+          TARGET: ${{ matrix.name }}
+          VERSION: ${{ steps.hog.outputs.version }}
+          HOG_PATH: ${{ steps.hog.outputs.hog-path }}
+          HOG_WORKER_PATH: ${{ steps.hog.outputs.hog-worker-path }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$VERSION" = "$HOG_VERSION" ] || fail "version is '$VERSION', expected $HOG_VERSION"
+          ls "$RUNNER_TEMP/setup-hog/$HOG_VERSION/hog-$TARGET".* >/dev/null || fail "The action didn't download the $TARGET archive"
+          [ "$("$HOG_PATH" --version)" = "$HOG_VERSION" ] || fail "hog-path '$HOG_PATH' doesn't run hog $HOG_VERSION"
+          [ "$(hog --version)" = "$HOG_VERSION" ] || fail "hog on PATH isn't hog $HOG_VERSION"
+          [ -f "$HOG_WORKER_PATH" ] || fail "hog-worker-path '$HOG_WORKER_PATH' is not a file"
+          [ "$(dirname "$HOG_WORKER_PATH")" = "$(dirname "$HOG_PATH")" ] || fail "hog-worker-path '$HOG_WORKER_PATH' is not next to hog-path '$HOG_PATH'"
+          [ "${HOG_NO_UPDATE_CHECK:-}" = 1 ] || fail "HOG_NO_UPDATE_CHECK is not set for later steps"
+
+      # A dry run of process needs no login, and fails with worker_missing when hog-worker isn't next to hog.
+      - name: Check that hog starts hog-worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$dist"
+          printf 'console.log(1);\n//# sourceMappingURL=app.js.map\n' >"$dist/app.js"
+          printf '{"version":3,"sources":["app.ts"],"names":[],"mappings":"AAAA"}' >"$dist/app.js.map"
+          result=$(hog error-tracking process "$dist" --dry-run -o json)
+          grep -q '"symbolSets":\[{' <<<"$result" || { echo "::error::hog planned no symbol set: $result"; exit 1; }
+
+  # The default version is the newest 1.x.
+  default-version:
+    name: Install the newest 1.x
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.hog.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up hog
+        id: hog
+        uses: ./
+
+      - name: Check the version
+        env:
+          VERSION: ${{ steps.hog.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^1\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The default version resolved to '$VERSION', expected a 1.x release"; exit 1; }
+          [ "$(hog --version)" = "$VERSION" ] || { echo "::error::hog on PATH isn't $VERSION"; exit 1; }
+
+  # A later job on the same runner type takes the archive the first one saved to the cache.
+  cached:
+    name: Install from the cache
+    needs: default-version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up hog
+        id: hog
+        uses: ./
+        with:
+          version: ${{ needs.default-version.outputs.version }}
+
+      - name: Check that the archive came from the cache
+        env:
+          CACHE_HIT: ${{ steps.hog.outputs.cache-hit }}
+          VERSION: ${{ needs.default-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          [ "$CACHE_HIT" = true ] || { echo "::error::Expected a cache hit, got '$CACHE_HIT'"; exit 1; }
+          [ "$(hog --version)" = "$VERSION" ] || { echo "::error::hog on PATH isn't $VERSION"; exit 1; }
+
+  # A checksum the sha256 input doesn't list fails the step, so a pinned workflow can't run another binary.
+  wrong-pin:
+    name: Refuse an archive the pin doesn't list
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up hog
+        id: hog
+        continue-on-error: true
+        uses: ./
+        with:
+          version: ${{ env.HOG_VERSION }}
+          sha256: 0000000000000000000000000000000000000000000000000000000000000000
+          cache: 'false'
+
+      - name: Check that the step failed without installing hog
+        env:
+          OUTCOME: ${{ steps.hog.outcome }}
+          HOG_PATH: ${{ steps.hog.outputs.hog-path }}
+        run: |
+          [ "$OUTCOME" = failure ] || { echo "::error::Expected the step to fail, got $OUTCOME"; exit 1; }
+          [ -z "$HOG_PATH" ] || { echo "::error::Expected no hog-path, got $HOG_PATH"; exit 1; }
+          if command -v hog >/dev/null; then echo "::error::hog is on PATH"; exit 1; fi

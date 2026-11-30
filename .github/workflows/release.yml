@@ -1,0 +1,141 @@
+name: Release
+
+# A push to main that changes VERSION releases that version, once a member of
+# @PostHog/client-libraries-approvers or @PostHog/team-client-libraries approves the Release environment.
+# Only the releaser app, whose key lives in that environment, can create or move a v* tag.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - VERSION
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A cancelled run can leave a version untagged, so runs queue instead of cancelling each other.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      major: ${{ steps.version.outputs.major }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read VERSION and look for its tag
+        id: version
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' <VERSION)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error title=Invalid version::VERSION holds '$version'. Use a version such as 1.0.1."
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "major=${version%%.*}" >>"$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags "https://github.com/$REPOSITORY" "refs/tags/v$version" >/dev/null; then
+            echo "::notice title=Already released::v$version exists, so there is nothing to release."
+            echo "release=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "release=true" >>"$GITHUB_OUTPUT"
+          fi
+
+  notify-approval-needed:
+    name: Notify Slack - Approval Needed
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    uses: posthog/.github/.github/workflows/notify-approval-needed.yml@5ba5d24966f2c416ca792654638e4ce6f19f545b # main
+    with:
+      slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
+      slack_user_group_id: ${{ vars.GROUP_CLIENT_LIBRARIES_SLACK_GROUP_ID }}
+      checkout_repository: false
+      tag_pattern: "v[0-9]*.[0-9]*.[0-9]*"
+      tag_sort: version
+    secrets:
+      slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
+      posthog_project_api_key: ${{ secrets.POSTHOG_PROJECT_API_KEY }}
+
+  release:
+    name: Tag and release v${{ needs.check.outputs.version }}
+    needs: [check, notify-approval-needed]
+    # The Slack message is a courtesy, so a failed notification doesn't hold the release.
+    if: always() && !cancelled() && needs.check.result == 'success' && needs.check.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: Release
+    permissions:
+      contents: read
+    steps:
+      - name: Notify Slack - Approved
+        if: needs.notify-approval-needed.outputs.slack_ts != ''
+        continue-on-error: true
+        uses: posthog/.github/.github/actions/slack-thread-reply@cb0979b67dcd585828b61ac45927eef4da8f6287 # main
+        with:
+          slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
+          slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
+          thread_ts: ${{ needs.notify-approval-needed.outputs.slack_ts }}
+          message: "✅ Release approved! Tagging and releasing..."
+          emoji_reaction: "white_check_mark"
+
+      - name: Get a token from the releaser app
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_SETUP_HOG_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_SETUP_HOG_RELEASER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      # The tag goes on the commit that started this run, which is the one the approver saw.
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          VERSION: ${{ needs.check.outputs.version }}
+          MAJOR: ${{ needs.check.outputs.major }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh api "repos/$REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error title=Tag exists::$tag appeared while this run waited for approval. Check who created it."
+            exit 1
+          fi
+          gh api "repos/$REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$SHA" >/dev/null
+          # The repository has immutable releases on, so the published release locks the tag.
+          gh release create "$tag" --repo "$REPOSITORY" --verify-tag --title "$tag" --generate-notes --latest
+
+          # Users pin the floating major tag, such as v1, so it follows the newest release of that major.
+          if gh api "repos/$REPOSITORY/git/ref/tags/v$MAJOR" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$REPOSITORY/git/refs/tags/v$MAJOR" -f sha="$SHA" -F force=true >/dev/null
+          else
+            gh api "repos/$REPOSITORY/git/refs" -f ref="refs/tags/v$MAJOR" -f sha="$SHA" >/dev/null
+          fi
+          echo "Released $tag and moved v$MAJOR to $SHA"
+
+      - name: Notify Slack - Released
+        if: always() && needs.notify-approval-needed.outputs.slack_ts != ''
+        continue-on-error: true
+        uses: posthog/.github/.github/actions/slack-thread-reply@cb0979b67dcd585828b61ac45927eef4da8f6287 # main
+        with:
+          slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
+          slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
+          thread_ts: ${{ needs.notify-approval-needed.outputs.slack_ts }}
+          message: ${{ job.status == 'success' && format('🚀 setup-hog v{0} is released.', needs.check.outputs.version) || '❌ The release failed. Check the workflow run.' }}
+          emoji_reaction: ${{ job.status == 'success' && 'rocket' || 'x' }}

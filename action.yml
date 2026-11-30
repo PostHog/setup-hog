@@ -1,0 +1,75 @@
+name: "PostHog/setup-hog"
+
+description: "Install hog, the PostHog CLI, and put it on PATH"
+
+author: "PostHog"
+
+branding:
+  icon: terminal
+  color: white
+
+inputs:
+  version:
+    description: "The hog version to install: a major version such as 1 for its newest release, a minor version such as 1.2, or an exact version such as 1.2.3. Pin an exact version together with sha256 when what hog changes ships, such as source maps it injects into a build"
+    required: false
+    default: "1"
+  sha256:
+    description: "SHA-256 checksums of the hog archives the action may install, separated by spaces, commas or newlines, from the version's SHA256SUMS. List one per runner type the workflow uses. When set, the archive for the runner must be one of them, which pins the exact binary"
+    required: false
+  cache:
+    description: "Keep the downloaded archive in the GitHub Actions cache, by version and platform. The action checks the archive's checksum whether it comes from the cache or not"
+    required: false
+    default: "true"
+
+outputs:
+  version:
+    description: "The hog version the action installed"
+    value: ${{ steps.resolve.outputs.version }}
+  cache-hit:
+    description: "`true` when the archive came from the GitHub Actions cache"
+    value: ${{ steps.cache.outputs.cache-hit == 'true' }}
+  hog-path:
+    description: "Path to the hog binary. The action also adds its folder to PATH, so later steps can run `hog`"
+    value: ${{ steps.install.outputs.hog-path }}
+  hog-worker-path:
+    description: "Path to hog-worker, in the same folder as hog. hog starts it on its own for error tracking files, so copy it along when you move hog"
+    value: ${{ steps.install.outputs.hog-worker-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Pick the hog version
+      id: resolve
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: bash "$GITHUB_ACTION_PATH/setup.sh" resolve
+
+    - name: Restore hog from the cache
+      id: cache
+      if: inputs.cache == 'true'
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/setup-hog/${{ steps.resolve.outputs.version }}
+        key: setup-hog-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.target }}
+
+    - name: Install hog
+      id: install
+      shell: bash
+      env:
+        HOG_VERSION: ${{ steps.resolve.outputs.version }}
+        HOG_FILE: ${{ steps.resolve.outputs.file }}
+        HOG_ARCHIVE_DIR: ${{ runner.temp }}/setup-hog/${{ steps.resolve.outputs.version }}
+        INPUT_SHA256: ${{ inputs.sha256 }}
+      run: bash "$GITHUB_ACTION_PATH/setup.sh" install
+
+    # Saved only after the checksum passed. A cache entry can't be replaced, so a failed save
+    # because another job saved the same key first doesn't fail the step.
+    - name: Save hog to the cache
+      if: inputs.cache == 'true' && steps.install.outputs.downloaded == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/setup-hog/${{ steps.resolve.outputs.version }}
+        key: setup-hog-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.target }}
