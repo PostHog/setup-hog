@@ -6,6 +6,7 @@ set -euo pipefail
 releases="https://releases.posthog.com/hog"
 github="https://github.com/PostHog/posthog/releases/download"
 
+# Writes to stdout when $2 is -.
 fetch() {
     curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 10 -o "$2" "$1"
 }
@@ -26,7 +27,7 @@ newest_matching() {
     local prefix="$1" latest
     # The latest manifest names the newest stable release, which matches the prefix unless a newer
     # major or minor came out since.
-    latest=$(curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 10 "$releases/latest/manifest.json" 2>/dev/null |
+    latest=$(fetch "$releases/latest/manifest.json" - 2>/dev/null |
         sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' | head -n1 || true)
     if [[ "$latest" == "$prefix".* ]]; then
         echo "$latest"
@@ -44,7 +45,7 @@ newest_matching() {
 }
 
 resolve() {
-    local requested version target os arch file
+    local requested version target arch file
     requested="${INPUT_VERSION#v}"
     if [[ "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
         version="$requested"
@@ -59,41 +60,30 @@ resolve() {
         exit 1
     fi
 
+    # RUNNER_ARCH is the runner's own architecture. uname -m can't be trusted on its own, because Git
+    # Bash runs as x64 under emulation on Windows on Arm.
+    case "${RUNNER_ARCH:-$(uname -m)}" in
+        X64 | x86_64) arch=x64 ;;
+        ARM64 | aarch64 | arm64) arch=arm64 ;;
+        *)
+            echo "::error title=Unsupported runner::hog runs on x64 and arm64. This runner is ${RUNNER_ARCH:-$(uname -m)}."
+            exit 1
+            ;;
+    esac
     case "$(uname -s)" in
-        Linux) os=linux ;;
-        Darwin) os=darwin ;;
-        MINGW* | MSYS* | CYGWIN*) os=windows ;;
+        Linux) target="linux-$arch" ;;
+        Darwin) target="darwin-$arch" ;;
+        MINGW* | MSYS* | CYGWIN*) target="windows-$arch" ;;
         *)
             echo "::error title=Unsupported runner::hog runs on Linux, macOS and Windows. This runner is $(uname -s)."
             exit 1
             ;;
     esac
-    case "$os/$(uname -m)" in
-        linux/x86_64 | windows/x86_64) arch=x64 ;;
-        linux/aarch64 | linux/arm64) arch=arm64 ;;
-        darwin/arm64) arch=arm64 ;;
-        # A shell under Rosetta reports x86_64 on Apple silicon, where the native build is faster.
-        darwin/x86_64)
-            if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
-                arch=arm64
-            else
-                arch=x64
-            fi
-            ;;
-        *)
-            echo "::error title=Unsupported runner::hog runs on x64 and arm64. This runner is $(uname -s) on $(uname -m)."
-            exit 1
-            ;;
-    esac
-    # Git Bash runs as x64 under emulation on Windows on Arm, so uname can't tell the two apart.
-    if [ "$os" = windows ] && [ "${RUNNER_ARCH:-}" = ARM64 ]; then
-        arch=arm64
-    fi
-    target="$os-$arch"
+
     # musl systems such as Alpine have a loader named ld-musl-<arch>.so.1. A glibc system can have
     # one too, from a musl package, and the musl hog doesn't run there, so glibc wins whenever it's
     # present.
-    if [ "$os" = linux ] && ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+    if [ "${target%%-*}" = linux ] && ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
         for loader in /lib/ld-musl-* /usr/lib/ld-musl-*; do
             if [ -e "$loader" ]; then
                 target="$target-musl"
@@ -101,7 +91,7 @@ resolve() {
             fi
         done
     fi
-    if [ "$os" = windows ]; then
+    if [ "${target%%-*}" = windows ]; then
         file="hog-$target.zip"
     else
         file="hog-$target.tar.gz"
@@ -109,7 +99,6 @@ resolve() {
 
     {
         echo "version=$version"
-        echo "target=$target"
         echo "file=$file"
     } >>"$GITHUB_OUTPUT"
     echo "hog $version, $file"
@@ -134,18 +123,21 @@ install() {
     fi
 
     mkdir -p "$HOG_ARCHIVE_DIR"
-    if [ -f "$archive" ] && [ "$(sha256 "$archive")" = "$expected" ]; then
+    actual=""
+    if [ -f "$archive" ]; then
+        actual=$(sha256 "$archive")
+    fi
+    if [ "$actual" = "$expected" ]; then
         echo "hog $version comes from the cache."
     else
-        rm -f "$archive"
-        if ! fetch "$releases/v$version/$file" "$archive"; then
+        # One quick try at releases.posthog.com, because the GitHub release is the fallback.
+        if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 1 --connect-timeout 10 -o "$archive" "$releases/v$version/$file"; then
             echo "Couldn't download $file from releases.posthog.com, so it comes from the GitHub release."
             fetch "$github/hog%2Fv$version/$file" "$archive"
         fi
-        echo "downloaded=true" >>"$GITHUB_OUTPUT"
+        actual=$(sha256 "$archive")
     fi
 
-    actual=$(sha256 "$archive")
     if [ "$actual" != "$expected" ]; then
         echo "::error title=hog checksum mismatch::$file doesn't match the checksum in the hog $version GitHub release."
         exit 1
@@ -164,19 +156,14 @@ install() {
     case "$file" in
         *.zip)
             exe=.exe
-            if command -v unzip >/dev/null 2>&1; then
-                unzip -q -o "$archive" -d "$dir"
-            else
-                # shellcheck disable=SC2016 # PowerShell expands $env:, not bash.
-                ARCHIVE="$archive" DEST="$dir" \
-                    pwsh -NoProfile -Command 'Expand-Archive -Force -LiteralPath $env:ARCHIVE -DestinationPath $env:DEST'
-            fi
+            # Git for Windows, which provides the bash that runs this, ships unzip.
+            unzip -q -o "$archive" -d "$dir"
             ;;
         *) tar -xzf "$archive" -C "$dir" ;;
     esac
-    if [ -n "$exe" ] && command -v cygpath >/dev/null 2>&1; then
-        dir=$(cygpath -w "$dir")
-        dir="${dir//\\//}"
+    # GITHUB_PATH and the outputs need a Windows path, such as D:/a/_temp/hog-1.0.0.
+    if [ -n "$exe" ]; then
+        dir=$(cygpath -m "$dir")
     fi
 
     # hog 0.1.0 archives hold no hog-worker, so that output stays empty for them.

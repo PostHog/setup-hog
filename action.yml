@@ -52,7 +52,7 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/setup-hog/${{ steps.resolve.outputs.version }}
-        key: setup-hog-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.target }}
+        key: setup-hog-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.file }}
 
     - name: Install hog
       id: install
@@ -67,9 +67,9 @@ runs:
     # Saved only after the checksum passed. A cache entry can't be replaced, so a failed save
     # because another job saved the same key first doesn't fail the step.
     - name: Save hog to the cache
-      if: inputs.cache == 'true' && steps.install.outputs.downloaded == 'true'
+      if: inputs.cache == 'true' && steps.cache.outputs.cache-hit != 'true'
       continue-on-error: true
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/setup-hog/${{ steps.resolve.outputs.version }}
-        key: setup-hog-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.target }}
+        key: setup-hog-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.file }}

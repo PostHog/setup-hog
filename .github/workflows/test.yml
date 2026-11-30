@@ -41,9 +41,10 @@ jobs:
         if: matrix.container != ''
         run: apk add --no-cache bash curl libstdc++ libgcc
 
-      - name: Install the musl loader
+      # The action only looks for the loader's file name.
+      - name: Add a musl loader
         if: matrix.musl-loader
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl
+        run: sudo touch /lib/ld-musl-x86_64.so.1
 
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -93,18 +94,35 @@ jobs:
           result=$(hog error-tracking process "$dist" --dry-run -o json)
           grep -q '"symbolSets":\[{' <<<"$result" || { echo "::error::hog planned no symbol set: $result"; exit 1; }
 
-  # The default version is the newest 1.x.
+  # One job for the version and cache checks, because each needs only a Linux runner.
   default-version:
-    name: Install the newest 1.x
+    name: Refuse an unpinned archive, install the newest 1.x, then from the cache
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    outputs:
-      version: ${{ steps.hog.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Set up hog
+      # A checksum the sha256 input doesn't list fails the step, so a pinned workflow can't run another binary.
+      - name: Set up hog with a pin that doesn't match
+        id: wrong-pin
+        continue-on-error: true
+        uses: ./
+        with:
+          version: ${{ env.HOG_VERSION }}
+          sha256: 0000000000000000000000000000000000000000000000000000000000000000
+          cache: 'false'
+
+      - name: Check that the step failed without installing hog
+        env:
+          OUTCOME: ${{ steps.wrong-pin.outcome }}
+          HOG_PATH: ${{ steps.wrong-pin.outputs.hog-path }}
+        run: |
+          [ "$OUTCOME" = failure ] || { echo "::error::Expected the step to fail, got $OUTCOME"; exit 1; }
+          [ -z "$HOG_PATH" ] || { echo "::error::Expected no hog-path, got $HOG_PATH"; exit 1; }
+          if command -v hog >/dev/null; then echo "::error::hog is on PATH"; exit 1; fi
+
+      - name: Set up the newest 1.x
         id: hog
         uses: ./
 
@@ -116,54 +134,18 @@ jobs:
           [[ "$VERSION" =~ ^1\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The default version resolved to '$VERSION', expected a 1.x release"; exit 1; }
           [ "$(hog --version)" = "$VERSION" ] || { echo "::error::hog on PATH isn't $VERSION"; exit 1; }
 
-  # A later job on the same runner type takes the archive the first one saved to the cache.
-  cached:
-    name: Install from the cache
-    needs: default-version
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      # Without the local copy, the next run has to restore the archive the first one saved.
+      - name: Remove the local copy
+        run: rm -rf "$RUNNER_TEMP/setup-hog"
 
-      - name: Set up hog
-        id: hog
+      - name: Set up the same version again
+        id: cached
         uses: ./
         with:
-          version: ${{ needs.default-version.outputs.version }}
+          version: ${{ steps.hog.outputs.version }}
 
       - name: Check that the archive came from the cache
         env:
-          CACHE_HIT: ${{ steps.hog.outputs.cache-hit }}
-          VERSION: ${{ needs.default-version.outputs.version }}
+          CACHE_HIT: ${{ steps.cached.outputs.cache-hit }}
         run: |
-          set -euo pipefail
           [ "$CACHE_HIT" = true ] || { echo "::error::Expected a cache hit, got '$CACHE_HIT'"; exit 1; }
-          [ "$(hog --version)" = "$VERSION" ] || { echo "::error::hog on PATH isn't $VERSION"; exit 1; }
-
-  # A checksum the sha256 input doesn't list fails the step, so a pinned workflow can't run another binary.
-  wrong-pin:
-    name: Refuse an archive the pin doesn't list
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Set up hog
-        id: hog
-        continue-on-error: true
-        uses: ./
-        with:
-          version: ${{ env.HOG_VERSION }}
-          sha256: 0000000000000000000000000000000000000000000000000000000000000000
-          cache: 'false'
-
-      - name: Check that the step failed without installing hog
-        env:
-          OUTCOME: ${{ steps.hog.outcome }}
-          HOG_PATH: ${{ steps.hog.outputs.hog-path }}
-        run: |
-          [ "$OUTCOME" = failure ] || { echo "::error::Expected the step to fail, got $OUTCOME"; exit 1; }
-          [ -z "$HOG_PATH" ] || { echo "::error::Expected no hog-path, got $HOG_PATH"; exit 1; }
-          if command -v hog >/dev/null; then echo "::error::hog is on PATH"; exit 1; fi
