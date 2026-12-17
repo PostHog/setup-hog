@@ -181,8 +181,9 @@ install() {
     case "$file" in
         *.zip)
             exe=.exe
-            # Git for Windows, which provides the bash that runs this, ships unzip.
-            unzip -q -o "$archive" -d "$dir"
+            # Windows' own tar reads zip archives. Newer Git for Windows releases ship no unzip, and
+            # the tar Git for Windows puts first on PATH is GNU tar, which can't read zip.
+            "$(cygpath -S)/tar.exe" -xf "$archive" -C "$dir"
             ;;
         *) tar -xzf "$archive" -C "$dir" ;;
     esac
