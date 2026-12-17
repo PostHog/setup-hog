@@ -4,7 +4,10 @@
 set -euo pipefail
 
 releases="https://releases.posthog.com/hog"
-github="https://github.com/PostHog/posthog/releases/download"
+# hog is released from PostHog/hog, where every release has a v<version> tag. Releases up to 1.2.1
+# were cut from the monorepo before hog moved, so their GitHub releases stay there under hog/v tags.
+hog_repo="https://github.com/PostHog/hog"
+monorepo="https://github.com/PostHog/posthog"
 # The version goes into URLs and paths, so it is checked against this wherever it comes from. curl
 # resolves ../ in a URL, so a version such as 1.0.0/../.. could point the checksum at another repository.
 exact_version='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
@@ -41,11 +44,24 @@ newest_matching() {
         echo "::error title=git not found::hog $latest is the latest release, so finding the newest $prefix.x needs git to list the release tags. Install git, or set the version input to an exact version." >&2
         exit 1
     fi
-    git ls-remote --tags --refs https://github.com/PostHog/posthog "hog/v$prefix.*" |
-        sed 's#.*refs/tags/hog/v##' |
+    # PostHog/hog carries the tags of the monorepo releases too, so its tags list every release.
+    git ls-remote --tags --refs "$hog_repo" "v$prefix.*" |
+        sed 's#.*refs/tags/v##' |
         grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' |
         sort -t. -k1,1n -k2,2n -k3,3n |
         tail -n1 || true
+}
+
+# Prints where the files of hog $1's GitHub release download from.
+release_downloads() {
+    local major minor patch
+    IFS=. read -r major minor patch <<<"${1%%-*}"
+    # 10# reads 08 as eight, where bash would take a leading zero for octal.
+    if ((10#$major < 1 || (10#$major == 1 && (10#$minor < 2 || (10#$minor == 2 && 10#$patch <= 1))))); then
+        echo "$monorepo/releases/download/hog%2Fv$1"
+    else
+        echo "$hog_repo/releases/download/v$1"
+    fi
 }
 
 resolve() {
@@ -110,17 +126,18 @@ resolve() {
 
 install() {
     local version="$HOG_VERSION" file="$HOG_FILE" archive="$HOG_ARCHIVE_DIR/$HOG_FILE"
-    local sums dir expected actual exe=""
+    local sums dir expected actual downloads exe=""
     if ! [[ "$version" =~ $exact_version ]]; then
         echo "::error title=Invalid version::'$version' is not a hog version."
         exit 1
     fi
+    downloads=$(release_downloads "$version")
     dir="$RUNNER_TEMP/hog-$version"
     sums="$RUNNER_TEMP/hog-$version-SHA256SUMS"
 
     # The checksum always comes from the GitHub release, so the bucket, the GitHub release and the
     # cache would all have to hold the same wrong file for a bad archive to pass.
-    if ! fetch "$github/hog%2Fv$version/SHA256SUMS" "$sums"; then
+    if ! fetch "$downloads/SHA256SUMS" "$sums"; then
         echo "::error title=No hog release::Couldn't download the SHA256SUMS of hog $version from its GitHub release. Check the version input, then re-run the job in case GitHub failed."
         exit 1
     fi
@@ -141,7 +158,7 @@ install() {
         # One quick try at releases.posthog.com, because the GitHub release is the fallback.
         if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 1 --connect-timeout 10 -o "$archive" "$releases/v$version/$file"; then
             echo "Couldn't download $file from releases.posthog.com, so it comes from the GitHub release."
-            fetch "$github/hog%2Fv$version/$file" "$archive"
+            fetch "$downloads/$file" "$archive"
         fi
         actual=$(sha256 "$archive")
     fi
@@ -164,8 +181,9 @@ install() {
     case "$file" in
         *.zip)
             exe=.exe
-            # Git for Windows, which provides the bash that runs this, ships unzip.
-            unzip -q -o "$archive" -d "$dir"
+            # Windows' own tar reads zip archives. Newer Git for Windows releases ship no unzip, and
+            # the tar Git for Windows puts first on PATH is GNU tar, which can't read zip.
+            "$(cygpath -S)/tar.exe" -xf "$archive" -C "$dir"
             ;;
         *) tar -xzf "$archive" -C "$dir" ;;
     esac
