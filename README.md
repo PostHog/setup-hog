@@ -53,7 +53,7 @@ jobs:
 ### Pin the exact binary
 
 When what hog writes ships, such as the chunk IDs it injects into a bundle, pin the version and the checksum of each archive your runners use.
-Copy the checksums from the `SHA256SUMS` of the [GitHub release](https://github.com/PostHog/posthog/releases?q=hog%2Fv&expanded=true):
+Copy the checksums from the `SHA256SUMS` of the [GitHub release](https://github.com/PostHog/hog/releases) (releases up to 1.2.1 are in the [monorepo](https://github.com/PostHog/posthog/releases?q=hog%2Fv&expanded=true)):
 
 ```yaml
 - uses: PostHog/setup-hog@v1
