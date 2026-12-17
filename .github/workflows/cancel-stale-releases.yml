@@ -1,0 +1,33 @@
+name: Cancel stale releases
+
+# A release run waits for approval of the Release environment for up to 30 days, and runs share one
+# concurrency group, so an unapproved run holds back every later release. A run that is still waiting
+# hasn't tagged anything, so cancelling it is safe. Run the Release workflow by hand to release later.
+on:
+  schedule:
+    - cron: '0 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write # cancel runs of the Release workflow
+
+jobs:
+  cancel:
+    name: Cancel release runs waiting for approval for over 7 days
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Cancel stale release runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          MAX_WAIT_DAYS: 7
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d "$MAX_WAIT_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)
+          gh run list --repo "$REPOSITORY" --workflow release.yml --status waiting --limit 100 \
+            --json databaseId,createdAt --jq ".[] | select(.createdAt < \"$cutoff\") | .databaseId" |
+            while read -r run; do
+              gh run cancel "$run" --repo "$REPOSITORY"
+              echo "::notice title=Cancelled a stale release::Run $run waited for approval for over $MAX_WAIT_DAYS days."
+            done
